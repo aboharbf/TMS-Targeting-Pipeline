@@ -1,4 +1,5 @@
 import itertools
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -13,10 +14,37 @@ SECTION = '=' * 90
 PAIRWISE_HEADER = (f"{'Comparison':<22} {'mean_diff':>10} {'SD_diff':>10} {'t':>10} "
                    f"{'p_raw':>12} {'p_corr':>12} {'sig':>5}")
 
+# Effect size column added to RM-ANOVA tables (ASCII so stats files write under any encoding)
+ETA_COL = 'Partial Eta^2'
+
 
 def fmt_level(g):
     """Level label for tables: strings as-is, numbers compactly (0.3, 4)."""
     return g if isinstance(g, str) else f'{g:g}'
+
+
+# --- Effect sizes ---
+
+def partial_eta_sq(F, df1, df2):
+    """
+    Partial eta^2 from an F test: SS_effect / (SS_effect + SS_error) = F*df1 / (F*df1 + df2).
+    Exact for RM-ANOVA, where each effect has its own error term. For a paired t-test use F = t^2, df1 = 1.
+    """
+    return F * df1 / (F * df1 + df2)
+
+
+def format_f(F, df1, df2):
+    """F statistic with its degrees of freedom: 'F(2, 48) = 3.4567'."""
+    return f'F({df1:g}, {df2:g}) = {F:.4f}'
+
+
+def format_anova_effects(table):
+    """One report line per effect of an AnovaRM table: 'effect: F(df1, df2) = F, p = p, partial eta^2 = eta'."""
+    width = max(len(str(effect)) for effect in table.index)
+    return [f"{str(effect):<{width}}: {format_f(row['F Value'], row['Num DF'], row['Den DF'])}, "
+            f"p = {row['Pr > F']:.2e}, "
+            f"partial eta^2 = {partial_eta_sq(row['F Value'], row['Num DF'], row['Den DF']):.3f}"
+            for effect, row in table.iterrows()]
 
 
 # --- Distances ---
@@ -192,12 +220,36 @@ def select_subjects(base_df, param_df, mode='both', peak_sign='abs', match_sessi
             param[param['subject'].isin(keep)].reset_index(drop=True))
 
 
+# --- Subject interventions ---
+
+# One row per subject: subject (zero-padded, matching the coordinate files), tbs ('itbs' / 'ctbs').
+INTERVENTION_FILE = Path(__file__).parent / 'subjectInterventions.csv'
+
+
+def load_interventions():
+    """Each subject's TBS arm, read with string subject IDs so '001' keeps its zeros."""
+    return pd.read_csv(INTERVENTION_FILE, dtype={'subject': str})
+
+
+def add_intervention(df):
+    """
+    Add a tbs column to a coordinates / results table with a string subject column. Subjects
+    missing from INTERVENTION_FILE get NaN; a subject listed twice there raises a MergeError.
+    """
+    if not pd.api.types.is_string_dtype(df['subject']):
+        raise TypeError("df['subject'] is not a string column: read the CSV with "
+                        "dtype={'subject': str, 'session': str} so subject IDs match INTERVENTION_FILE")
+    return df.merge(load_interventions(), on='subject', how='left', validate='many_to_one')
+
+
 # --- Tests ---
 
 def rm_test(data, var, groups):
     """
     One-way repeated measures test of mean_distance across levels of var (data has one row per subject x level).
     Paired t-test for 2 levels, RM-ANOVA + Bonferroni-corrected paired t-tests for more.
+    'F', 'df1', 'df2' and 'eta_p' give the omnibus test as F(df1, df2) with partial eta^2
+    (for a paired t-test F = t^2 with df (1, n-1), matching a 2-level RM-ANOVA).
     'pairwise' holds every paired comparison (the t-test itself when there are 2 levels, k=1);
     'comparisons' holds the brackets to plot.
     """
@@ -209,11 +261,12 @@ def rm_test(data, var, groups):
     if len(groups) == 2:
         test, stat_name = 'ttest', 't'
         stat, p_val = ttest_rel(group_data[0], group_data[1])
+        F, df1, df2 = stat ** 2, 1, len(group_data[0]) - 1
     else:
         test, stat_name = 'anova', 'F'
-        res = AnovaRM(data=data, depvar='mean_distance', subject='subject', within=[var]).fit()
-        stat = res.anova_table['F Value'].values[0]
-        p_val = res.anova_table['Pr > F'].values[0]
+        row = AnovaRM(data=data, depvar='mean_distance', subject='subject', within=[var]).fit().anova_table.iloc[0]
+        stat, p_val = row['F Value'], row['Pr > F']
+        F, df1, df2 = stat, row['Num DF'], row['Den DF']
 
     # The paired t-statistic is mean_diff / (SD_diff / sqrt(n)), so a larger mean difference can still
     # give a higher p-value when the difference varies more between subjects (larger SD_diff).
@@ -238,17 +291,24 @@ def rm_test(data, var, groups):
     comparisons.sort(key=lambda x: abs(x['pos2'] - x['pos1']))
 
     return {'test': test, 'stat': stat, 'p_val': p_val, 'stat_name': stat_name, 'groups': groups,
+            'F': F, 'df1': df1, 'df2': df2, 'eta_p': partial_eta_sq(F, df1, df2),
             'k': k, 'descriptives': descriptives, 'pairwise': pairwise, 'comparisons': comparisons}
 
 
 def rm_anova(data, within, label=None):
-    """Factorial RM-ANOVA of mean_distance; prints the table under label (if given) and returns anova_table."""
+    """
+    Factorial RM-ANOVA of mean_distance; returns anova_table with an ETA_COL (partial eta^2) column.
+    If label is given, prints the table and one 'F(df1, df2) = F, p, partial eta^2' line per effect under it.
+    """
     res = AnovaRM(data=data, depvar='mean_distance', subject='subject', within=within).fit()
+    table = res.anova_table
+    table[ETA_COL] = partial_eta_sq(table['F Value'], table['Num DF'], table['Den DF'])
     if label:
         print(label)
         print('=' * 60)
         print(res)
-    return res.anova_table
+        print('\n'.join(format_anova_effects(table)))
+    return table
 
 
 # --- Reporting ---
@@ -262,9 +322,13 @@ def format_pairwise(r):
 
 
 def format_rm_test(result, label, descriptives=False):
-    """rm_test result as text: test statistic, optional group descriptives, pairwise table."""
-    testName = 'paired t-test' if result['test'] == 'ttest' else 'RM-ANOVA'
-    lines = [f"{label}: {testName}, {result['stat_name']}={result['stat']:.4f}, p={result['p_val']:.2e}"]
+    """rm_test result as text: test statistic with df and partial eta^2, optional group descriptives, pairwise table."""
+    fStr = format_f(result['F'], result['df1'], result['df2'])
+    if result['test'] == 'ttest':
+        stat = f"paired t-test, t({result['df2']:g}) = {result['stat']:.4f} [{fStr}]"
+    else:
+        stat = f'RM-ANOVA, {fStr}'
+    lines = [f"{label}: {stat}, p = {result['p_val']:.2e}, partial eta^2 = {result['eta_p']:.3f}"]
 
     if descriptives:
         lines.append('  Group descriptives:')
@@ -290,16 +354,17 @@ def write_rm_test(f, result, label):
 
 
 def write_anova_table(f, table, label):
-    """Full RM-ANOVA table plus a list of the significant effects."""
+    """Full RM-ANOVA table, a report line (F(df1, df2), p, partial eta^2) per effect, and the significant effects."""
     f.write(label + '\n')
     f.write(SECTION + '\n\n')
     f.write(table.to_string())
-    f.write('\n\n')
+    f.write('\n\nAll effects:\n')
+    f.write(''.join(f'  {line}\n' for line in format_anova_effects(table)))
+    f.write('\n')
     sig_effects = table[table['Pr > F'] < 0.05]
     if len(sig_effects) > 0:
         f.write('Significant effects (p < 0.05):\n')
-        for effect_name, row in sig_effects.iterrows():
-            f.write(f"  {effect_name}: F={row['F Value']:.4f}, p={row['Pr > F']:.2e}\n")
+        f.write(''.join(f'  {line}\n' for line in format_anova_effects(sig_effects)))
     else:
         f.write('No significant effects at p < 0.05.\n')
     f.write('\n' + SECTION + '\n\n')
