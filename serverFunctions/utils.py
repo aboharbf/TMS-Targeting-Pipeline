@@ -112,6 +112,56 @@ def rawT1(dataDir, subj):
     return sorted(glob.glob(f"{dataDir}/{subj}/anat/{subj}_T1fs_conform.nii*"))
 
 
+# A PA phase-encoding tag in an image name: '_pa_e1', '_pa.nii', 'dir-PA_epi', ...
+# The separators keep words that merely contain 'pa' (e.g. 'param') from matching.
+PA_NAME = re.compile(r'(?:^|[_.-])(?:dir-)?pa(?:[_.-]|$)', re.IGNORECASE)
+
+
+def readPhaseEncoding(jsonPath):
+    """A BIDS sidecar's PhaseEncodingDirection ('j', 'j-', ...), or None if it has none or can't be read."""
+    try:
+        with open(jsonPath) as fh:
+            return json.load(fh).get('PhaseEncodingDirection')
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def reversePE(sesDir, fwdJsons):
+    """
+    Find a raw session's reverse phase-encoding images, for afni_proc's blip block.
+
+    Looks in sesDir and a BIDS-style sesDir/fmap/ for images (.nii / .nii.gz) that are
+    named with a PA direction (PA_NAME), or whose sidecar's PhaseEncodingDirection is
+    the opposite of the forward runs' (fwdJsons, e.g. 'j' vs 'j-'). The sidecar test
+    only runs when the forward sidecars agree on one direction.
+
+    Returns (images, fwdDir): the matching image paths, sorted, and the forward runs'
+    PhaseEncodingDirection (None if missing or not unique).
+    """
+    fwdDirs = {readPhaseEncoding(p) for p in fwdJsons} - {None}
+    fwdDir = fwdDirs.pop() if len(fwdDirs) == 1 else None
+    revDir = None if fwdDir is None else (fwdDir[:-1] if fwdDir.endswith('-') else fwdDir + '-')
+
+    images = []
+    for folder in (sesDir, os.path.join(sesDir, 'fmap')):
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            if name.endswith('.nii.gz'):
+                stem = name[:-len('.nii.gz')]
+            elif name.endswith('.nii'):
+                stem = name[:-len('.nii')]
+            else:
+                continue
+            sidecar = os.path.join(folder, stem + '.json')
+            byName = PA_NAME.search(stem) is not None
+            bySidecar = (revDir is not None and os.path.isfile(sidecar)
+                         and readPhaseEncoding(sidecar) == revDir)
+            if byName or bySidecar:
+                images.append(os.path.join(folder, name))
+    return sorted(images), fwdDir
+
+
 def rawSession(dataDir, subj, ses, task, nEchoes):
     """
     Find and check one session's raw inputs, by the rules preprocScript.py applies
@@ -120,7 +170,9 @@ def rawSession(dataDir, subj, ses, task, nEchoes):
 
     Rules: run-01 and run-02 each have exactly nEchoes echo files, and run-01 has
     nEchoes sidecars that all hold an EchoTime. run-02's sidecars aren't used, so
-    their count is only noted.
+    their count is only noted. So is a reverse phase-encoding scan (reversePE),
+    which the blip block will need (newRunPlan.md item 2) but preprocScript
+    doesn't use yet.
 
     Returns a dict:
         checks     list of (item, status, detail), in report order; status is
@@ -129,9 +181,10 @@ def rawSession(dataDir, subj, ses, task, nEchoes):
         problems   'missing/bad item (detail)' per blocking check; empty = usable
         run1epi, run2epi   echo files, sorted so they line up with echoTimes
         echoTimes  run-01 echo times in ms, as strings for -echo_times
+        reversePE  reverse phase-encoding images found (see reversePE), sorted
     """
     sesDir = f"{dataDir}/{subj}/ses-{ses}"
-    out = {'checks': [], 'problems': [], 'run1epi': [], 'run2epi': [], 'echoTimes': []}
+    out = {'checks': [], 'problems': [], 'run1epi': [], 'run2epi': [], 'echoTimes': [], 'reversePE': []}
 
     def check(item, status, detail=''):
         out['checks'].append((item, status, detail))
@@ -179,6 +232,18 @@ def rawSession(dataDir, subj, ses, task, nEchoes):
         check('run-02 sidecars', 'found', f"{len(jsons2)}")
     else:
         check('run-02 sidecars', 'note', f"{len(jsons2)}, expected {nEchoes}")
+
+    # Reverse phase-encoding scan for blip: reported, never blocking (yet).
+    revImages, fwdDir = reversePE(sesDir, jsons)
+    out['reversePE'] = revImages
+    if revImages:
+        check('reverse PE', 'found', ', '.join(os.path.relpath(p, sesDir) for p in revImages))
+    elif fwdDir is None:
+        check('reverse PE', 'note', "none named PA; run-01 sidecars give no single "
+                                    "PhaseEncodingDirection to compare against")
+    else:
+        check('reverse PE', 'note', f"none named PA or with PhaseEncodingDirection opposite "
+                                    f"run-01's '{fwdDir}'")
 
     return out
 

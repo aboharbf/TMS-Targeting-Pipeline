@@ -4,7 +4,9 @@ One report per stage, each a .txt in the current directory, overwritten each run
 
 Stages so far:
     raw       inputs preprocScript.py needs (T1, echoes, sidecars), by the same
-              rules: utils.rawT1 / rawSession.
+              rules: utils.rawT1 / rawSession. Also notes each session's reverse
+              phase-encoding scan (utils.reversePE), which blip will need but
+              nothing uses yet.
     preproc   what preprocScript.py's job leaves in each session's results dir
               (out.ss_review, base errts, x07's inputs): utils.preprocSession.
               Covers the errts check fileCheck.py used to make.
